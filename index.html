@@ -181,10 +181,8 @@
 
 <!-- ============ EARN ============ -->
 <section id="tab-earn" class="hidden">
-  <h2 style="margin-top:4px">Earn ⭐</h2>
-  <p class="sub">Free checks bring people in. Paid plans unlock the deep checks.
-    Stars land in the bot's balance and can be withdrawn via Fragment as TON
-    (1,000⭐ minimum, after a 21-day hold, roughly $0.013 per Star).</p>
+  <h2 style="margin-top:4px">Plans ⭐</h2>
+  <p class="sub">Start free. Paid plans unlock the deep checks, leak tests and bulk lists.</p>
   <div id="pay-notice" class="notice hidden"></div>
 
   <div class="card plan">
@@ -204,29 +202,6 @@
     <div><div class="price">75⭐</div><button class="ghost buy" data-plan="daypass" data-stars="75">Buy</button></div>
   </div>
 
-  <h2>Earnings calculator</h2>
-  <div class="card">
-    <label for="calc-users">Users per day</label>
-    <input id="calc-users" type="number" min="0" value="200">
-    <label for="calc-conv">% who pay</label>
-    <input id="calc-conv" type="number" min="0" max="100" step="0.1" value="3">
-    <label for="calc-price">Average price (⭐)</label>
-    <input id="calc-price" type="number" min="0" value="25">
-    <div class="calc-out" id="calc-out" style="margin-top:14px"></div>
-  </div>
-
-  <h2>Go-live checklist</h2>
-  <div class="card">
-    <ol class="check">
-      <li>✅ Create the bot with @BotFather (@CleanIPCheckerBot)</li>
-      <li>✅ Attach this mini app (short name <b>cleanip</b>)</li>
-      <li>Host this page on GitHub Pages and point BotFather at the URL</li>
-      <li>Deploy the small Stars backend and set <code>BACKEND_URL</code> in this file</li>
-      <li>Enable two-step verification on your Telegram account</li>
-      <li>Set up a TON wallet for Fragment withdrawals</li>
-      <li>Remember: earned Stars unlock after 21 days, 1,000⭐ minimum</li>
-    </ol>
-  </div>
 </section>
 
 <footer>CleanIP Checker · Scores are estimates from public IP databases.<br>
@@ -236,7 +211,7 @@ Different services classify the same IP differently.</footer>
   <button data-tab="check" class="active"><span class="ic">◎</span>Check</button>
   <button data-tab="bulk"><span class="ic">☰</span>Bulk list</button>
   <button data-tab="history"><span class="ic">↻</span>History</button>
-  <button data-tab="earn"><span class="ic">⭐</span>Earn</button>
+  <button data-tab="earn"><span class="ic">⭐</span>Plans</button>
 </nav>
 
 <script>
@@ -623,23 +598,6 @@ $("btn-copy-all").addEventListener("click", e =>
     ? r.host + " | " + r.ip + " | score " + r.score + " | " +
       [r.info.city, r.info.country].filter(Boolean).join(", ") + " | " + r.kind
     : r.host + " | lookup failed").join("\n"), e.target));
-
-/* ---------- earn: calculator ---------- */
-function runCalc() {
-  const users = Math.max(0, +$("calc-users").value || 0);
-  const conv  = Math.max(0, +$("calc-conv").value || 0) / 100;
-  const price = Math.max(0, +$("calc-price").value || 0);
-  const starsDay = users * conv * price;
-  const usdMonth = starsDay * 30 * CONFIG.STAR_USD;
-  const days = starsDay > 0 ? Math.ceil(1000 / starsDay) : null;
-  $("calc-out").innerHTML =
-    "≈ <b>" + Math.round(starsDay).toLocaleString() + "⭐ / day</b><br>" +
-    "≈ <b>$" + usdMonth.toFixed(2) + " / month</b> at ~$" + CONFIG.STAR_USD + "/⭐<br>" +
-    (days ? "First 1,000⭐ withdrawal in ≈ <b>" + days + " days</b> of sales" +
-            " (plus Telegram's 21-day hold)" : "Add users or a price to see projections.");
-}
-["calc-users","calc-conv","calc-price"].forEach(id => $(id).addEventListener("input", runCalc));
-runCalc();
 
 /* ---------- earn: Stars payments (real backend required) ---------- */
 function payNotice(msg) {
