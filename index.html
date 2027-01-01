@@ -3,6 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!--
+  Content-Security-Policy (meta tag: GitHub Pages can't set headers).
+  Tradeoff, honestly: this page ships inline style and script blocks, so
+  'unsafe-inline' is required for both — that weakens CSP's XSS protection
+  until the JS/CSS are extracted to same-origin files (then drop it, or use
+  hashes/nonces). What it still buys: no external scripts except Telegram's
+  SDK, fetch/XHR only to the backend + the IP-lookup hosts below, no plugins,
+  no form posts, no <base> hijack. frame-ancestors / sandbox are ignored in
+  meta CSP, so they're omitted rather than pretending they apply — Telegram
+  must be able to frame this page anyway. WebRTC ICE/STUN is not governed by
+  CSP, so the leak probe's stun: server keeps working under this policy.
+-->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://telegram.org 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://cleanip-checker-backend.daisybrown636.workers.dev https://ipwho.is https://ipapi.co https://api.ipify.org https://api6.ipify.org https://dns.google; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>CleanIP Checker — Is your IP clean or flagged?</title>
 <meta name="description" content="Check if your IP looks clean or flagged: location, ISP, proxy/VPN signals, timezone mismatch, IPv6 and WebRTC leaks.">
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
@@ -154,8 +167,11 @@
   <p class="sub">Paste up to 20 proxies or IPs, one per line
     (<code>host:port</code>, <code>user:pass@host:port</code> and plain IPs all work).</p>
   <div class="notice">Honest limit: a browser can't open raw TCP connections, so this can't prove a
-    proxy is alive or measure its speed. Passwords in pasted lines are stripped on this device and never sent anywhere. It resolves each host and checks how its IP looks —
+    proxy is alive or measure its speed. Usernames/passwords in pasted lines are stripped on this
+    device — only the host is sent, and credentials are never sent or stored. Results show hosts
+    only. It resolves each host and checks how its IP looks —
     location, ISP, proxy/hosting flags and clean score. Test liveness in your proxy app.</div>
+  <div id="bulk-error" class="notice error hidden"></div>
   <div id="bulk-locked" class="notice hidden">🔒 Bulk list needs a Bulk credit (50⭐) or a Day pass.
     <button class="ghost" id="btn-bulk-unlock" style="margin-left:8px">See plans</button></div>
   <textarea id="bulk-input" placeholder="193.36.221.84:17522&#10;user:pass@proxy.example.com:8080&#10;8.8.8.8"></textarea>
@@ -174,7 +190,17 @@
 <!-- ============ HISTORY ============ -->
 <section id="tab-history" class="hidden">
   <h2 style="margin-top:4px">History</h2>
-  <p class="sub">Saved on this device only.</p>
+  <p class="sub">Off by default. If you opt in, checks are saved on this device only —
+    at most 20 entries, auto-deleted after 7 days. Turning it off stops new saves;
+    existing entries stay until they expire or you clear them below.
+    Bulk lists and passwords are never saved.</p>
+  <div class="card">
+    <label for="history-optin" style="margin:0;display:flex;align-items:center;gap:10px;
+      font-size:15px;color:var(--text);cursor:pointer">
+      <input type="checkbox" id="history-optin" style="width:auto;margin:0">
+      Save my check history on this device
+    </label>
+  </div>
   <div class="stats">
     <div class="card"><b id="stat-count">0</b><span>checks</span></div>
     <div class="card"><b id="stat-avg">–</b><span>average score</span></div>
@@ -214,7 +240,10 @@
 <footer>CleanIP Checker · Scores are estimates from public IP databases.<br>
 Different services classify the same IP differently.<br>
 Privacy: the IP you check is sent to public lookup services (ipwho.is / ipapi.co);
-your own exit IP is detected via ipify. History stays on this device.</footer>
+your own exit IP is detected via ipify. Deep check sends your exit IP, IPv6,
+WebRTC result, timezone and language to our backend for scoring; bulk sends
+hosts only (credentials stripped on this device). History is opt-in and stays
+on this device.</footer>
 
 <nav class="tabs">
   <button data-tab="check" class="active"><span class="ic">◎</span>Check</button>
@@ -228,6 +257,9 @@ your own exit IP is detected via ipify. History stays on this device.</footer>
 const CONFIG = {
   BACKEND_URL: "https://cleanip-checker-backend.daisybrown636.workers.dev",
   HISTORY_KEY: "cleanip_history_v1",
+  HISTORY_OPTIN_KEY: "cleanip_history_optin_v1",
+  HISTORY_MAX: 20,
+  HISTORY_RETENTION_MS: 7 * 24 * 60 * 60 * 1000,
   MANUAL_KEY: "cleanip_manual_v1",
   MAX_BULK: 20,
   FREE_MANUAL_PER_DAY: 3
@@ -415,17 +447,46 @@ function webrtcIPs() {
   });
 }
 
-/* ---------- history ---------- */
+/* ---------- history (opt-in, on-device only) ----------
+   Default OFF for new users: nothing is saved unless the toggle in the
+   History tab is on. Entries older than 7 days are purged on load/render
+   and the list is capped at 20, whether or not saving is currently on
+   (existing entries are retained until expiry/clear, but no new ones are
+   added while opted out). Only single-check results are ever passed here;
+   bulk input/results and any credentials are never stored. */
+function historyOptedIn() {
+  try { return localStorage.getItem(CONFIG.HISTORY_OPTIN_KEY) === "1"; }
+  catch (e) { return false; }
+}
 function loadHistory() {
-  try { return JSON.parse(localStorage.getItem(CONFIG.HISTORY_KEY)) || []; }
+  let raw;
+  try { raw = JSON.parse(localStorage.getItem(CONFIG.HISTORY_KEY)) || []; }
   catch (e) { return []; }
+  if (!Array.isArray(raw)) raw = [];
+  const cutoff = Date.now() - CONFIG.HISTORY_RETENTION_MS;
+  const kept = raw
+    .filter(x => x && Number(x.at) > cutoff)
+    .slice(0, CONFIG.HISTORY_MAX);
+  if (kept.length !== raw.length) {           // purge expired/overflow now
+    try {
+      if (kept.length) localStorage.setItem(CONFIG.HISTORY_KEY, JSON.stringify(kept));
+      else localStorage.removeItem(CONFIG.HISTORY_KEY);
+    } catch (e) {}
+  }
+  return kept;
 }
 function saveHistory(entry) {
+  if (!historyOptedIn()) return;
   const h = loadHistory();
   h.unshift(entry);
-  try { localStorage.setItem(CONFIG.HISTORY_KEY, JSON.stringify(h.slice(0, 50))); } catch (e) {}
+  try {
+    localStorage.setItem(CONFIG.HISTORY_KEY,
+      JSON.stringify(h.slice(0, CONFIG.HISTORY_MAX)));
+  } catch (e) {}
 }
 function renderHistory() {
+  const toggle = $("history-optin");
+  if (toggle) toggle.checked = historyOptedIn();
   const h = loadHistory();
   $("stat-count").textContent = h.length;
   $("stat-avg").textContent = h.length ? Math.round(h.reduce((a, x) => a + x.score, 0) / h.length) : "–";
@@ -443,6 +504,13 @@ $("btn-clear-history").addEventListener("click", () => {
   try { localStorage.removeItem(CONFIG.HISTORY_KEY); } catch (e) {}
   renderHistory();
 });
+$("history-optin").addEventListener("change", e => {
+  try {
+    localStorage.setItem(CONFIG.HISTORY_OPTIN_KEY, e.target.checked ? "1" : "0");
+  } catch (err) {}
+  renderHistory();  // turning off keeps existing entries until expiry/clear
+});
+loadHistory();      // purge expired entries on load, opted in or not
 
 /* ---------- check UI ---------- */
 function showError(msg) {
@@ -450,7 +518,40 @@ function showError(msg) {
   el.textContent = msg;
   el.classList.toggle("hidden", !msg);
 }
+/* Tolerate the backend's info/scored shapes (snake_case fields, signals as
+   [level,title,detail] tuples or objects) alongside the local ones. */
+function normalizeInfo(info) {
+  info = info || {};
+  return {
+    ip: info.ip || "", city: info.city || "", region: info.region || "",
+    country: info.country || "",
+    countryCode: info.countryCode || info.country_code || "",
+    isp: info.isp || info.org || "", org: info.org || "",
+    connType: info.connType || info.conn_type || "",
+    timezone: info.timezone || "", security: info.security || null
+  };
+}
+function normalizeScored(scored) {
+  scored = scored || {};
+  const signals = (Array.isArray(scored.signals) ? scored.signals : []).map(s => {
+    const t = Array.isArray(s)
+      ? [s[0], s[1], s[2]]
+      : [s && (s.level || s.status), s && (s.title || s.name),
+         s && (s.detail || s.description || s.message)];
+    return [["good", "warn", "bad"].includes(t[0]) ? t[0] : "warn",
+            String(t[1] || "Signal"), String(t[2] || "")];
+  });
+  const fixes = (Array.isArray(scored.fixes) ? scored.fixes : [])
+    .map(f => String((f && typeof f === "object") ? (f.text || f.fix || "") : f))
+    .filter(Boolean);
+  return {
+    score: Math.max(0, Math.min(100, Math.round(Number(scored.score) || 0))),
+    signals, fixes, kind: String(scored.kind || "unknown")
+  };
+}
 function renderResult(info, scored, deep) {
+  info = normalizeInfo(info);
+  scored = normalizeScored(scored);
   const v = verdict(scored.score);
   $("score-num").textContent = scored.score;
   const ring = $("ring-fg");
@@ -479,43 +580,71 @@ function renderResult(info, scored, deep) {
     place: [info.city, info.country].filter(Boolean).join(", "), at: Date.now() });
 }
 
-async function runCheckMe(deep) {
-  const btn = deep ? $("btn-deep") : $("btn-check-me");
+/* Free check stays fully client-side. Deep check collects the on-device
+   signals (exit IP, IPv6, WebRTC, timezone/language) and sends them to the
+   backend, which reserves/commits/releases the credit and does the lookup
+   + scoring — the client never spends a credit itself. */
+async function runCheckMe() {
+  const btn = $("btn-check-me");
   const oldText = btn.textContent;
   btn.disabled = true; btn.textContent = "Checking…"; showError("");
   try {
-    if (deep) {
-      const spent = await consumeCredit("pro");
-      if (!spent.ok) { showPlans(spent.message); return; }
-    }
     const exit = await myExitIP(false);
-    let info, extra = {};
-    if (deep) {
-      const [i, v6, rtc] = await Promise.all([
-        lookupIP(exit), myExitIP(true).catch(() => null), webrtcIPs()]);
-      info = i;
-      let v6Country = null;
-      if (v6 && v6 !== exit) {
-        try { v6Country = (await lookupIP(v6)).countryCode; } catch (e) {}
-      }
-      const leak = rtc.find(ip => ip !== exit && !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip));
-      extra = { deviceTz: Intl.DateTimeFormat().resolvedOptions().timeZone,
-        lang: navigator.language, ipv6Checked: true, ipv6: v6, ipv6Country: v6Country,
-        webrtcChecked: true, webrtcLeak: leak || null };
-    } else {
-      info = await lookupIP(exit);
-    }
-    renderResult(info, scoreInfo(info, extra), deep);
-    if (!deep) btn.textContent = "Check again (free)";
+    const info = await lookupIP(exit);
+    renderResult(info, scoreInfo(info, {}), false);
+    btn.textContent = "Check again (free)";
   } catch (e) {
     showError("Couldn't complete the check (" + e.message + "). Check your connection and try again.");
     btn.textContent = oldText;
-  } finally { btn.disabled = false; if (deep) refreshGatingUI(); }
+  } finally { btn.disabled = false; }
 }
-$("btn-check-me").addEventListener("click", () => runCheckMe(false));
-$("btn-deep").addEventListener("click", () => runCheckMe(true));
 
-const IP_RE = /^(\d{1,3}\.){3}\d{1,3}$|^[a-f0-9:]+$/i;
+async function runDeepCheck() {
+  if (!initData()) {
+    return showPlans("Open CleanIP Checker inside Telegram to use the Deep check.");
+  }
+  const btn = $("btn-deep");
+  btn.disabled = true; btn.textContent = "Checking…"; showError("");
+  try {
+    const [exit, v6, rtc] = await Promise.all([
+      myExitIP(false), myExitIP(true).catch(() => null), webrtcIPs()]);
+    let v6Country = null;
+    if (v6 && v6 !== exit) {
+      try { v6Country = (await lookupIP(v6)).countryCode || null; } catch (e) {}
+    }
+    const leak = rtc.find(ip => ip !== exit &&
+      !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip));
+    let status, data;
+    try {
+      ({ status, data } = await backendPost("/premium/deep", {
+        init_data: initData(),
+        exit_ip: exit,
+        device_tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "",
+        lang: navigator.language || "",
+        ipv6: v6 || null,
+        ipv6_country: v6Country,
+        webrtc_leak: leak || null
+      }, 30000));
+    } catch (e) {
+      showError("Couldn't reach the backend for the Deep check. If a credit " +
+        "was reserved it should be released — reopen Plans to check your balance.");
+      refreshEntitlement();
+      return;
+    }
+    applyEntitlement(data);
+    if (status === 200 && data.ok) {
+      renderResult(data.info, data.scored, true);
+      return;
+    }
+    const err = premiumError(status, data, "pro");
+    if (err.toPlans) showPlans(err.message); else showError(err.message);
+  } catch (e) {
+    showError("Couldn't complete the Deep check (" + e.message + ").");
+  } finally { btn.disabled = false; refreshGatingUI(); }
+}
+$("btn-check-me").addEventListener("click", runCheckMe);
+$("btn-deep").addEventListener("click", runDeepCheck);
+
 function validIP(ip) {
   if (/^(\d{1,3}\.){3}\d{1,3}$/.test(ip))
     return ip.split(".").every(o => Number(o) <= 255 && String(Number(o)) === o.replace(/^0+(?=\d)/, ""));
@@ -550,65 +679,93 @@ async function runCheckManual() {
 $("btn-check-ip").addEventListener("click", runCheckManual);
 $("manual-ip").addEventListener("keydown", e => { if (e.key === "Enter") runCheckManual(); });
 
-/* ---------- bulk ---------- */
+/* ---------- bulk ----------
+   Credentials are stripped here, on-device: only sanitized host/IP strings
+   are sent to the backend (which reserves/commits/releases the credit and
+   does resolution + lookup + scoring). Nothing from the pasted list —
+   credentials, hosts or results — is stored. */
 function parseHost(line) {
-  let s = line.trim();
+  let s = String(line || "").trim();
   if (!s) return null;
-  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");      // scheme
-  if (s.includes("@")) s = s.split("@").pop();          // user:pass@
-  s = s.split("/")[0];                                  // path
-  if (s.startsWith("[")) {                              // [ipv6]:port
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");       // scheme://
+  if (s.includes("@")) s = s.split("@").pop();           // user:pass@ -> after last @
+  s = s.split(/[/?#]/)[0];                               // path/query/fragment
+  if (s.startsWith("[")) {                               // [ipv6]:port
     const end = s.indexOf("]");
-    return end > 0 ? s.slice(1, end) : null;
+    s = end > 0 ? s.slice(1, end) : "";
+    return validIP(s) ? s : null;
   }
-  const parts = s.split(":");
-  return parts.length > 2 ? s : parts[0];               // bare IPv6 or host[:port]
+  if (validIP(s)) return s;                              // bare IPv4 / IPv6
+  // host[:port[:user:pass]] and friends: keep the host only, drop the rest
+  // so credentials in any position can never ride along.
+  const host = s.split(":")[0].replace(/\.$/, "");
+  if (/^[0-9.]+$/.test(host)) return validIP(host) ? host : null;
+  return /^[a-z0-9]([a-z0-9_-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9_-]*[a-z0-9])?)*$/i.test(host)
+    ? host : null;
 }
-async function resolveHost(host) {
-  if (IP_RE.test(host) && (host.includes(".") || host.includes(":"))) return host;
-  const d = await fetchJSON(
-    "https://dns.google/resolve?name=" + encodeURIComponent(host) + "&type=A", 6000);
-  const ans = (d.Answer || []).find(a => a.type === 1);
-  if (!ans) throw new Error("DNS resolution failed");
-  return ans.data;
+let bulkRows = [];   // backend results, hosts only — never credentials
+function showBulkError(msg) {
+  const el = $("bulk-error");
+  el.textContent = msg;
+  el.classList.toggle("hidden", !msg);
 }
-let bulkRows = [];
 async function runBulk() {
-  if (!hasBulkAccess()) { showPlans("Bulk list needs a Bulk credit (50⭐) or a Day pass."); return; }
-  const lines = $("bulk-input").value.split(/\r?\n/).map(parseHost).filter(Boolean)
-    .slice(0, CONFIG.MAX_BULK);
-  if (!lines.length) return;
-  const spent = await consumeCredit("bulk");
-  if (!spent.ok) { showPlans(spent.message); return; }
-  const btn = $("btn-bulk");
-  btn.disabled = true; btn.textContent = "Checking " + lines.length + "…";
-  bulkRows = [];
-  for (const host of lines) {
-    try {
-      const ip = await resolveHost(host);
-      const info = await lookupIP(ip);
-      const scored = scoreInfo(info, {});
-      bulkRows.push({ host, ip, info, score: scored.score, kind: scored.kind, ok: true });
-    } catch (e) {
-      bulkRows.push({ host, ok: false, error: e.message });
-    }
+  if (!initData()) {
+    return showPlans("Open CleanIP Checker inside Telegram to use Bulk list.");
   }
-  const passing = bulkRows.filter(r => r.ok && r.score >= 60).length;
-  $("bulk-summary").textContent =
-    "Results — " + passing + "/" + bulkRows.length + " passing (score ≥60)";
-  $("bulk-results").innerHTML = bulkRows.map(r => {
-    if (!r.ok) return '<div class="bulkitem"><div><div class="host">' + esc(r.host) +
-      '</div><div class="meta">Lookup failed: ' + esc(r.error) +
-      '</div></div><span class="pill muted">?</span></div>';
-    const v = verdict(r.score);
-    return '<div class="bulkitem"><div><div class="host">' + esc(r.host) +
-      (r.ip !== r.host ? " → " + esc(r.ip) : "") + '</div><div class="meta">' +
-      esc([r.info.city, r.info.country].filter(Boolean).join(", ")) + " · " +
-      esc(r.kind) + (r.info.isp ? " · " + esc(r.info.isp) : "") +
-      '</div></div><span class="pill ' + v[0] + '">' + r.score + "</span></div>";
-  }).join("");
-  $("bulk-results-wrap").classList.remove("hidden");
-  btn.disabled = false; btn.textContent = "Check list"; refreshGatingUI();
+  const parsed = $("bulk-input").value.split(/\r?\n/).map(parseHost).filter(Boolean);
+  if (!parsed.length) {
+    return showBulkError("Paste at least one proxy or IP, one per line.");
+  }
+  const hosts = parsed.slice(0, CONFIG.MAX_BULK);
+  showBulkError(parsed.length > CONFIG.MAX_BULK
+    ? "Only the first " + CONFIG.MAX_BULK + " lines were checked (limit per run)." : "");
+  const btn = $("btn-bulk");
+  btn.disabled = true; btn.textContent = "Checking " + hosts.length + "…";
+  try {
+    let status, data;
+    try {
+      ({ status, data } = await backendPost("/premium/bulk",
+        { init_data: initData(), hosts }, 60000));
+    } catch (e) {
+      showBulkError("Couldn't reach the backend for the bulk run. If a credit " +
+        "was reserved it should be released — reopen Plans to check your balance.");
+      refreshEntitlement();
+      return;
+    }
+    applyEntitlement(data);
+    if (status !== 200 || !data.ok) {
+      const err = premiumError(status, data, "bulk");
+      if (err.toPlans) showPlans(err.message); else showBulkError(err.message);
+      return;
+    }
+    // Re-sanitize echoed hosts defensively: results/copy can only ever
+    // contain a bare host, whatever the server sends back.
+    bulkRows = (Array.isArray(data.results) ? data.results : []).map(r => ({
+      host: parseHost(r && r.host) || "",
+      ip: (r && r.ip) || "",
+      score: Math.max(0, Math.min(100, Math.round(Number(r && r.score) || 0))),
+      kind: String((r && r.kind) || "unknown"),
+      city: (r && r.city) || "", country: (r && r.country) || "",
+      isp: (r && r.isp) || "",
+      ok: Boolean(r && r.ok), error: String((r && r.error) || "lookup failed")
+    })).filter(r => r.host);
+    const passing = bulkRows.filter(r => r.ok && r.score >= 60).length;
+    $("bulk-summary").textContent =
+      "Results — " + passing + "/" + bulkRows.length + " passing (score ≥60)";
+    $("bulk-results").innerHTML = bulkRows.map(r => {
+      if (!r.ok) return '<div class="bulkitem"><div><div class="host">' + esc(r.host) +
+        '</div><div class="meta">Lookup failed: ' + esc(r.error) +
+        '</div></div><span class="pill muted">?</span></div>';
+      const v = verdict(r.score);
+      return '<div class="bulkitem"><div><div class="host">' + esc(r.host) +
+        (r.ip && r.ip !== r.host ? " → " + esc(r.ip) : "") + '</div><div class="meta">' +
+        esc([r.city, r.country].filter(Boolean).join(", ")) + " · " +
+        esc(r.kind) + (r.isp ? " · " + esc(r.isp) : "") +
+        '</div></div><span class="pill ' + v[0] + '">' + r.score + "</span></div>";
+    }).join("");
+    $("bulk-results-wrap").classList.remove("hidden");
+  } finally { btn.disabled = false; refreshGatingUI(); }
 }
 $("btn-bulk").addEventListener("click", runBulk);
 
@@ -623,12 +780,13 @@ async function copyText(text, btn) {
   btn.textContent = "Copied ✓";
   setTimeout(() => btn.textContent = old, 1600);
 }
+/* Copy from results only — bare hosts, never the pasted credentials. */
 $("btn-copy-passing").addEventListener("click", e =>
   copyText(bulkRows.filter(r => r.ok && r.score >= 60).map(r => r.host).join("\n"), e.target));
 $("btn-copy-all").addEventListener("click", e =>
   copyText(bulkRows.map(r => r.ok
     ? r.host + " | " + r.ip + " | score " + r.score + " | " +
-      [r.info.city, r.info.country].filter(Boolean).join(", ") + " | " + r.kind
+      [r.city, r.country].filter(Boolean).join(", ") + " | " + r.kind
     : r.host + " | lookup failed").join("\n"), e.target));
 
 /* ---------- plans: entitlement + Stars payments ---------- */
@@ -643,13 +801,52 @@ function hasDaypass() { return planActive("daypass"); }
 function hasProAccess() { return hasDaypass() || planActive("pro"); }
 function hasBulkAccess() { return hasDaypass() || planActive("bulk"); }
 
-async function backendPost(path, body) {
-  const r = await fetch(CONFIG.BACKEND_URL.replace(/\/$/, "") + path, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body)
-  });
-  const data = await r.json().catch(() => ({}));
-  return { status: r.status, data };
+async function backendPost(path, body, ms) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms || 15000);
+  try {
+    const r = await fetch(CONFIG.BACKEND_URL.replace(/\/$/, "") + path, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body), signal: ctl.signal
+    });
+    const data = await r.json().catch(() => ({}));
+    return { status: r.status, data };
+  } finally { clearTimeout(t); }
+}
+
+/* Premium endpoints return the post-run entitlement; adopt it verbatim so
+   credit counts / Day-pass state stay in sync without a second round trip. */
+function applyEntitlement(data) {
+  if (data && data.entitlement) entitlement = data.entitlement;
+  refreshGatingUI();
+}
+
+/* Shared premium error mapping. The backend reserves the credit before
+   doing the work and releases it on failure, so credit_released means
+   "not charged" and we say so. */
+function premiumError(status, data, kind) {
+  data = data || {};
+  const released = data.credit_released
+    ? " Your credit was released — you were not charged." : "";
+  const need = kind === "pro"
+    ? "Deep check needs a Pro credit (25⭐) or a Day pass (75⭐)."
+    : "Bulk list needs a Bulk credit (50⭐) or a Day pass (75⭐).";
+  if (status === 401 || data.error === "open_in_telegram")
+    return { toPlans: true,
+      message: "Open CleanIP Checker inside Telegram to use paid plans." };
+  if (status === 403 || data.error === "no_credit")
+    return { toPlans: true, message: need };
+  if (status === 429 || data.error === "rate_limited")
+    return { toPlans: false,
+      message: "Too many checks in a row — wait a minute and try again." + released };
+  if (status === 502 || data.error === "lookup_failed")
+    return { toPlans: false,
+      message: "The IP lookup failed, so the check didn't complete." + released };
+  if (status === 503 || data.error === "storage_unhealthy")
+    return { toPlans: false,
+      message: "Paid checks are temporarily unavailable — try again in a few minutes." + released };
+  return { toPlans: false,
+    message: "Couldn't complete the paid check (HTTP " + status + ")." + released };
 }
 
 async function refreshEntitlement() {
@@ -659,20 +856,6 @@ async function refreshEntitlement() {
     entitlement = status === 200 ? data.entitlement : null;
   } catch (e) { entitlement = null; }
   refreshGatingUI();
-}
-
-async function consumeCredit(kind) {
-  if (!initData()) return { ok: false, message: "Open CleanIP Checker inside Telegram to use paid plans." };
-  try {
-    const { status, data } = await backendPost("/consume", { init_data: initData(), kind });
-    if (status === 200 && data.ok) { entitlement = data.entitlement; return { ok: true }; }
-    if (status === 403) return { ok: false, message:
-      (kind === "pro" ? "Deep check needs a Pro credit (25⭐)" : "Bulk list needs a Bulk credit (50⭐)") +
-      " or a Day pass (75⭐)." };
-    return { ok: false, message: "Couldn't verify your plan (HTTP " + status + "). Try again in a moment." };
-  } catch (e) {
-    return { ok: false, message: "Couldn't reach the backend to verify your plan. Check your connection." };
-  }
 }
 
 function refreshGatingUI() {
