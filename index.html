@@ -86,9 +86,8 @@
   .stats{display:flex;gap:10px}.stats .card{flex:1;text-align:center;margin:0}
   .stats b{font-size:22px;display:block}.stats span{color:var(--muted);font-size:12px}
   label{font-size:13px;color:var(--muted);display:block;margin:12px 0 6px}
-  .calc-out{font-size:15px;line-height:1.9}
-  .calc-out b{color:var(--accent)}
-  ol.check{margin:6px 0 0;padding-left:22px;color:var(--muted);font-size:14px;line-height:1.75}
+  .locked{border:1px dashed rgba(127,145,164,.45);text-align:center;color:var(--muted)}
+  .locked b{color:var(--text)}
   .hist{display:flex;justify-content:space-between;gap:10px;padding:11px 0;
     border-bottom:1px solid rgba(127,145,164,.16);font-size:14px}
   .hist:last-child{border-bottom:0}
@@ -126,7 +125,12 @@
     </div>
   </div>
 
-  <button class="primary" id="btn-check-me">Check my connection</button>
+  <button class="primary" id="btn-check-me">Check my connection (free)</button>
+  <div style="height:10px"></div>
+  <button class="ghost" id="btn-deep" style="width:100%">🔒 Deep check — leak tests + fixes (Pro / Day pass)</button>
+  <p class="sub" id="deep-note" style="margin-top:8px">Free check: score, location, ISP and basic flags.
+    Deep check adds timezone, IPv6 and WebRTC leak tests plus the fix list, and uses 1 Pro credit
+    (unlimited with a Day pass).</p>
 
   <div id="signals-wrap" class="hidden">
     <h2>Signals</h2>
@@ -150,8 +154,10 @@
   <p class="sub">Paste up to 20 proxies or IPs, one per line
     (<code>host:port</code>, <code>user:pass@host:port</code> and plain IPs all work).</p>
   <div class="notice">Honest limit: a browser can't open raw TCP connections, so this can't prove a
-    proxy is alive or measure its speed. It resolves each host and checks how its IP looks —
+    proxy is alive or measure its speed. Passwords in pasted lines are stripped on this device and never sent anywhere. It resolves each host and checks how its IP looks —
     location, ISP, proxy/hosting flags and clean score. Test liveness in your proxy app.</div>
+  <div id="bulk-locked" class="notice hidden">🔒 Bulk list needs a Bulk credit (50⭐) or a Day pass.
+    <button class="ghost" id="btn-bulk-unlock" style="margin-left:8px">See plans</button></div>
   <textarea id="bulk-input" placeholder="193.36.221.84:17522&#10;user:pass@proxy.example.com:8080&#10;8.8.8.8"></textarea>
   <div style="height:10px"></div>
   <button class="primary" id="btn-bulk">Check list</button>
@@ -179,22 +185,23 @@
   <button class="ghost" id="btn-clear-history" style="width:100%">Clear history</button>
 </section>
 
-<!-- ============ EARN ============ -->
+<!-- ============ PLANS ============ -->
 <section id="tab-earn" class="hidden">
   <h2 style="margin-top:4px">Plans ⭐</h2>
   <p class="sub">Start free. Paid plans unlock the deep checks, leak tests and bulk lists.</p>
   <div id="pay-notice" class="notice hidden"></div>
+  <div class="card" id="plan-status">Checking your plan…</div>
 
   <div class="card plan">
     <div><b>Free</b><small>Check my connection + 3 manual IP checks a day</small></div>
     <div class="price">0⭐</div>
   </div>
   <div class="card plan">
-    <div><b>Pro check</b><small>Full signal report, leak tests and fix list for one IP</small></div>
+    <div><b>Pro check</b><small>1 deep check: full signal report, leak tests and fix list (credit valid 30 days)</small></div>
     <div><div class="price">25⭐</div><button class="ghost buy" data-plan="pro" data-stars="25">Buy</button></div>
   </div>
   <div class="card plan">
-    <div><b>Bulk list</b><small>Check up to 20 proxies/IPs in one go</small></div>
+    <div><b>Bulk list</b><small>1 bulk run of up to 20 proxies/IPs (credit valid 30 days)</small></div>
     <div><div class="price">50⭐</div><button class="ghost buy" data-plan="bulk" data-stars="50">Buy</button></div>
   </div>
   <div class="card plan">
@@ -205,7 +212,9 @@
 </section>
 
 <footer>CleanIP Checker · Scores are estimates from public IP databases.<br>
-Different services classify the same IP differently.</footer>
+Different services classify the same IP differently.<br>
+Privacy: the IP you check is sent to public lookup services (ipwho.is / ipapi.co);
+your own exit IP is detected via ipify. History stays on this device.</footer>
 
 <nav class="tabs">
   <button data-tab="check" class="active"><span class="ic">◎</span>Check</button>
@@ -216,17 +225,12 @@ Different services classify the same IP differently.</footer>
 
 <script>
 "use strict";
-/* ================================================================
-   CONFIG — set BACKEND_URL once the Stars backend is deployed.
-   The backend must expose:  POST {BACKEND_URL}/create-invoice
-   body: {plan, stars, user_id}  ->  returns {invoice_link}
-   Leave empty to keep payments honestly disabled.
-   ================================================================ */
 const CONFIG = {
   BACKEND_URL: "https://cleanip-checker-backend.daisybrown636.workers.dev",
-  STAR_USD: 0.013,          // approx. withdrawal value per Star
   HISTORY_KEY: "cleanip_history_v1",
-  MAX_BULK: 20
+  MANUAL_KEY: "cleanip_manual_v1",
+  MAX_BULK: 20,
+  FREE_MANUAL_PER_DAY: 3
 };
 
 const tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
@@ -427,6 +431,8 @@ function renderHistory() {
   $("stat-avg").textContent = h.length ? Math.round(h.reduce((a, x) => a + x.score, 0) / h.length) : "–";
   $("stat-best").textContent = h.length ? Math.max(...h.map(x => x.score)) : "–";
   $("history-list").innerHTML = h.length ? h.map(x => {
+    x = { ip: String(x.ip || ""), place: String(x.place || ""),
+          score: Math.max(0, Math.min(100, Number(x.score) || 0)), at: Number(x.at) || Date.now() };
     const v = verdict(x.score);
     return '<div class="hist"><div><div>' + esc(x.ip) + '</div><div class="meta">' +
       esc(x.place || "") + " · " + esc(new Date(x.at).toLocaleString()) +
@@ -444,7 +450,7 @@ function showError(msg) {
   el.textContent = msg;
   el.classList.toggle("hidden", !msg);
 }
-function renderResult(info, scored) {
+function renderResult(info, scored, deep) {
   const v = verdict(scored.score);
   $("score-num").textContent = scored.score;
   const ring = $("ring-fg");
@@ -465,54 +471,77 @@ function renderResult(info, scored) {
     '<div class="signal"><div class="dot ' + s[0] + '">' +
     (s[0] === "good" ? "✓" : s[0] === "warn" ? "!" : "✕") +
     "</div><div><b>" + esc(s[1]) + "</b><small>" + esc(s[2]) + "</small></div></div>").join("");
-  $("fixes").innerHTML = scored.fixes.map(f => "<li>" + esc(f) + "</li>").join("");
+  $("fixes").innerHTML = deep
+    ? scored.fixes.map(f => "<li>" + esc(f) + "</li>").join("")
+    : '<li>🔒 Fix list, timezone / IPv6 / WebRTC leak tests are in the Deep check (Pro / Day pass).</li>';
   $("signals-wrap").classList.remove("hidden");
   saveHistory({ ip: info.ip, score: scored.score,
     place: [info.city, info.country].filter(Boolean).join(", "), at: Date.now() });
 }
 
-async function runCheckMe() {
-  const btn = $("btn-check-me");
+async function runCheckMe(deep) {
+  const btn = deep ? $("btn-deep") : $("btn-check-me");
+  const oldText = btn.textContent;
   btn.disabled = true; btn.textContent = "Checking…"; showError("");
   try {
-    const exit = await myExitIP(false);
-    const [info, v6, rtc] = await Promise.all([
-      lookupIP(exit),
-      myExitIP(true).catch(() => null),
-      webrtcIPs()
-    ]);
-    let v6Country = null;
-    if (v6 && v6 !== exit) {
-      try { v6Country = (await lookupIP(v6)).countryCode; } catch (e) {}
+    if (deep) {
+      const spent = await consumeCredit("pro");
+      if (!spent.ok) { showPlans(spent.message); return; }
     }
-    const leak = rtc.find(ip => ip !== exit && !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip));
-    const scored = scoreInfo(info, {
-      deviceTz: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      lang: navigator.language,
-      ipv6Checked: true, ipv6: v6, ipv6Country: v6Country,
-      webrtcChecked: true, webrtcLeak: leak || null
-    });
-    renderResult(info, scored);
-    btn.textContent = "Check again";
+    const exit = await myExitIP(false);
+    let info, extra = {};
+    if (deep) {
+      const [i, v6, rtc] = await Promise.all([
+        lookupIP(exit), myExitIP(true).catch(() => null), webrtcIPs()]);
+      info = i;
+      let v6Country = null;
+      if (v6 && v6 !== exit) {
+        try { v6Country = (await lookupIP(v6)).countryCode; } catch (e) {}
+      }
+      const leak = rtc.find(ip => ip !== exit && !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip));
+      extra = { deviceTz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        lang: navigator.language, ipv6Checked: true, ipv6: v6, ipv6Country: v6Country,
+        webrtcChecked: true, webrtcLeak: leak || null };
+    } else {
+      info = await lookupIP(exit);
+    }
+    renderResult(info, scoreInfo(info, extra), deep);
+    if (!deep) btn.textContent = "Check again (free)";
   } catch (e) {
     showError("Couldn't complete the check (" + e.message + "). Check your connection and try again.");
-    btn.textContent = "Check my connection";
-  } finally { btn.disabled = false; }
+    btn.textContent = oldText;
+  } finally { btn.disabled = false; if (deep) refreshGatingUI(); }
 }
-$("btn-check-me").addEventListener("click", runCheckMe);
+$("btn-check-me").addEventListener("click", () => runCheckMe(false));
+$("btn-deep").addEventListener("click", () => runCheckMe(true));
 
 const IP_RE = /^(\d{1,3}\.){3}\d{1,3}$|^[a-f0-9:]+$/i;
+function validIP(ip) {
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(ip))
+    return ip.split(".").every(o => Number(o) <= 255 && String(Number(o)) === o.replace(/^0+(?=\d)/, ""));
+  return ip.includes(":") && /^[a-f0-9:]+$/i.test(ip) && ip.length <= 45;
+}
+function manualUsedToday() {
+  try {
+    const d = JSON.parse(localStorage.getItem(CONFIG.MANUAL_KEY)) || {};
+    return d.day === new Date().toDateString() ? (Number(d.count) || 0) : 0;
+  } catch (e) { return 0; }
+}
 async function runCheckManual() {
   const ip = $("manual-ip").value.trim();
   showError("");
-  if (!IP_RE.test(ip) || !ip.includes(".") && !ip.includes(":")) {
-    return showError("Enter a valid IPv4 or IPv6 address.");
+  if (!validIP(ip)) return showError("Enter a valid IPv4 or IPv6 address.");
+  if (!hasDaypass() && manualUsedToday() >= CONFIG.FREE_MANUAL_PER_DAY) {
+    return showError("Free manual checks used up for today (" + CONFIG.FREE_MANUAL_PER_DAY +
+      "/day). A Day pass removes the limit — see Plans ⭐.");
   }
   const btn = $("btn-check-ip");
   btn.disabled = true; btn.textContent = "…";
   try {
     const info = await lookupIP(ip);
-    renderResult(info, scoreInfo(info, {}));
+    try { localStorage.setItem(CONFIG.MANUAL_KEY, JSON.stringify(
+      { day: new Date().toDateString(), count: manualUsedToday() + 1 })); } catch (e) {}
+    renderResult(info, scoreInfo(info, {}), false);
     window.scrollTo({ top: 0, behavior: "smooth" });
   } catch (e) {
     showError("Lookup failed for " + ip + " (" + e.message + ").");
@@ -545,9 +574,12 @@ async function resolveHost(host) {
 }
 let bulkRows = [];
 async function runBulk() {
+  if (!hasBulkAccess()) { showPlans("Bulk list needs a Bulk credit (50⭐) or a Day pass."); return; }
   const lines = $("bulk-input").value.split(/\r?\n/).map(parseHost).filter(Boolean)
     .slice(0, CONFIG.MAX_BULK);
   if (!lines.length) return;
+  const spent = await consumeCredit("bulk");
+  if (!spent.ok) { showPlans(spent.message); return; }
   const btn = $("btn-bulk");
   btn.disabled = true; btn.textContent = "Checking " + lines.length + "…";
   bulkRows = [];
@@ -576,7 +608,7 @@ async function runBulk() {
       '</div></div><span class="pill ' + v[0] + '">' + r.score + "</span></div>";
   }).join("");
   $("bulk-results-wrap").classList.remove("hidden");
-  btn.disabled = false; btn.textContent = "Check list";
+  btn.disabled = false; btn.textContent = "Check list"; refreshGatingUI();
 }
 $("btn-bulk").addEventListener("click", runBulk);
 
@@ -599,48 +631,130 @@ $("btn-copy-all").addEventListener("click", e =>
       [r.info.city, r.info.country].filter(Boolean).join(", ") + " | " + r.kind
     : r.host + " | lookup failed").join("\n"), e.target));
 
-/* ---------- earn: Stars payments (real backend required) ---------- */
+/* ---------- plans: entitlement + Stars payments ---------- */
+let entitlement = null; // {plans:{pro:{active,credits,expires_at},...}} or null
+const initData = () => (tg && tg.initData) ? tg.initData : "";
+
+function planActive(id) {
+  const p = entitlement && entitlement.plans && entitlement.plans[id];
+  return Boolean(p && p.active);
+}
+function hasDaypass() { return planActive("daypass"); }
+function hasProAccess() { return hasDaypass() || planActive("pro"); }
+function hasBulkAccess() { return hasDaypass() || planActive("bulk"); }
+
+async function backendPost(path, body) {
+  const r = await fetch(CONFIG.BACKEND_URL.replace(/\/$/, "") + path, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  const data = await r.json().catch(() => ({}));
+  return { status: r.status, data };
+}
+
+async function refreshEntitlement() {
+  if (!initData()) { entitlement = null; refreshGatingUI(); return; }
+  try {
+    const { status, data } = await backendPost("/entitlement", { init_data: initData() });
+    entitlement = status === 200 ? data.entitlement : null;
+  } catch (e) { entitlement = null; }
+  refreshGatingUI();
+}
+
+async function consumeCredit(kind) {
+  if (!initData()) return { ok: false, message: "Open CleanIP Checker inside Telegram to use paid plans." };
+  try {
+    const { status, data } = await backendPost("/consume", { init_data: initData(), kind });
+    if (status === 200 && data.ok) { entitlement = data.entitlement; return { ok: true }; }
+    if (status === 403) return { ok: false, message:
+      (kind === "pro" ? "Deep check needs a Pro credit (25⭐)" : "Bulk list needs a Bulk credit (50⭐)") +
+      " or a Day pass (75⭐)." };
+    return { ok: false, message: "Couldn't verify your plan (HTTP " + status + "). Try again in a moment." };
+  } catch (e) {
+    return { ok: false, message: "Couldn't reach the backend to verify your plan. Check your connection." };
+  }
+}
+
+function refreshGatingUI() {
+  const deep = $("btn-deep"), bulkBtn = $("btn-bulk"), lock = $("bulk-locked");
+  if (deep) deep.textContent = hasDaypass()
+    ? "Deep check — leak tests + fixes (Day pass ✓)"
+    : hasProAccess()
+      ? "Deep check — leak tests + fixes (uses 1 Pro credit)"
+      : "🔒 Deep check — leak tests + fixes (Pro / Day pass)";
+  if (lock) lock.classList.toggle("hidden", hasBulkAccess());
+  if (bulkBtn) bulkBtn.textContent = hasDaypass()
+    ? "Check list (Day pass ✓)"
+    : hasBulkAccess() ? "Check list (uses 1 Bulk credit)" : "🔒 Check list (Bulk / Day pass)";
+  const st = $("plan-status");
+  if (st) {
+    if (!initData()) st.textContent = "Open inside Telegram to see and use your plan. Free check works here.";
+    else if (!entitlement) st.textContent = "Free plan. Paid plans unlock deep checks and bulk lists.";
+    else {
+      const parts = [];
+      const fmt = p => new Date(p.expires_at).toLocaleDateString();
+      if (planActive("daypass")) parts.push("⭐ Day pass active until " + fmt(entitlement.plans.daypass));
+      if (planActive("pro")) parts.push("Pro credits: " + entitlement.plans.pro.credits);
+      if (planActive("bulk")) parts.push("Bulk credits: " + entitlement.plans.bulk.credits);
+      st.textContent = parts.length ? parts.join(" · ") : "Free plan. Paid plans unlock deep checks and bulk lists.";
+    }
+  }
+}
+
+function showTab(name) {
+  document.querySelectorAll("nav.tabs button").forEach(b =>
+    b.classList.toggle("active", b.dataset.tab === name));
+  ["check","bulk","history","earn"].forEach(t =>
+    $("tab-" + t).classList.toggle("hidden", t !== name));
+  window.scrollTo(0, 0);
+}
+function showPlans(msg) { showTab("earn"); if (msg) payNotice(msg); }
+$("btn-bulk-unlock").addEventListener("click", () => showPlans(""));
+
 function payNotice(msg) {
   const el = $("pay-notice");
   el.textContent = msg;
   el.classList.remove("hidden");
   el.scrollIntoView({ behavior: "smooth", block: "center" });
 }
-async function buyPlan(plan, stars, btn) {
-  if (!CONFIG.BACKEND_URL) {
-    return payNotice("Payments switch on once the backend is connected. " +
-      "This preview can't take Stars yet — no charge was made.");
+async function buyPlan(plan, btn) {
+  if (!initData()) {
+    return payNotice("Open CleanIP Checker inside Telegram to pay with Stars ⭐ — no charge was made.");
   }
   btn.disabled = true;
   try {
-    const userId = tg && tg.initDataUnsafe && tg.initDataUnsafe.user
-      ? tg.initDataUnsafe.user.id : null;
-    const r = await fetch(CONFIG.BACKEND_URL.replace(/\/$/, "") + "/create-invoice", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ plan, stars, user_id: userId })
-    });
-    if (!r.ok) throw new Error("Backend returned HTTP " + r.status);
-    const data = await r.json();
-    if (!data.invoice_link) throw new Error("Backend didn't return an invoice_link");
+    const { status, data } = await backendPost("/create-invoice",
+      { plan, init_data: initData() });
+    if (status !== 200 || !data.invoice_link)
+      throw new Error("Backend returned HTTP " + status);
     if (tg && tg.openInvoice) {
-      tg.openInvoice(data.invoice_link, status => {
-        if (status === "paid")
-          payNotice("Payment received ⭐ Your plan unlocks once the bot confirms it.");
-        else if (status === "cancelled")
+      tg.openInvoice(data.invoice_link, async status2 => {
+        if (status2 === "paid") {
+          payNotice("Payment received ⭐ Unlocking your plan…");
+          for (let i = 0; i < 5; i++) {
+            await new Promise(r => setTimeout(r, 1500));
+            await refreshEntitlement();
+            if (hasProAccess() || hasBulkAccess()) break;
+          }
+          payNotice(hasProAccess() || hasBulkAccess()
+            ? "Plan unlocked ⭐ Deep check / Bulk are ready on their tabs."
+            : "Payment received ⭐ If the plan doesn't show in a minute, reopen the app or send /myplan to the bot.");
+        } else if (status2 === "cancelled") {
           payNotice("Payment cancelled — no Stars were charged.");
-        else
-          payNotice("Payment status: " + status + ". If Stars left your balance, contact the bot.");
+        } else {
+          payNotice("Payment status: " + status2 + ". If Stars left your balance, send /myplan to the bot.");
+        }
       });
     } else {
-      window.open(data.invoice_link, "_blank");
+      payNotice("Open inside Telegram to complete payment — no charge was made.");
     }
   } catch (e) {
     payNotice("Couldn't start payment: " + e.message);
   } finally { btn.disabled = false; }
 }
 document.querySelectorAll(".buy").forEach(btn =>
-  btn.addEventListener("click", () => buyPlan(btn.dataset.plan, +btn.dataset.stars, btn)));
+  btn.addEventListener("click", () => buyPlan(btn.dataset.plan, btn)));
+refreshEntitlement();
 </script>
 </body>
 </html>
