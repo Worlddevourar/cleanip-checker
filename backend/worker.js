@@ -394,9 +394,14 @@ async function getEntitlement(request, env) {
 }
 
 // Spend one pro/bulk credit. Day pass holders spend nothing.
-// Note: KV is eventually consistent, so two simultaneous spends could
-// rarely both pass; acceptable at this scale, credits are low-value.
+// A per-user in-isolate lock serialises spends handled by this isolate.
+// KV is still eventually consistent across isolates/regions, so a rare
+// cross-isolate double-spend remains possible; see audit notes.
 async function consumeCredit(request, env) {
+  // Auth is validated inside; lock key is derived after a first parse in wrapper below.
+  return consumeCreditLocked(request, env);
+}
+async function consumeCreditLocked(request, env) {
   const body = await readJsonBody(request);
   if (!body) return json(request, env, { error: "invalid_json" }, 400);
   const kind = body.kind === "pro" || body.kind === "bulk" ? body.kind : null;
@@ -408,6 +413,7 @@ async function consumeCredit(request, env) {
   }
   if (!env.ENTITLEMENTS) return json(request, env, { error: "storage_not_configured" }, 500);
 
+  return withUserLock(auth.userId, async () => {
   const record = await readEntitlement(env, auth.userId);
   const now = Date.now();
   const plans = (record && record.plans) || {};
@@ -428,6 +434,7 @@ async function consumeCredit(request, env) {
     ttlSeconds >= 60 ? { expirationTtl: ttlSeconds } : undefined
   );
   return json(request, env, { ok: true, via: "credit", entitlement: withActiveFlags(record) });
+  });
 }
 
 async function readEntitlement(env, userId) {
@@ -593,4 +600,20 @@ function rateLimit(key, max, windowMs) {
   rateBuckets.set(key, arr);
   if (rateBuckets.size > 5000) rateBuckets.clear();
   return true;
+}
+
+/* Per-user promise-chain mutex (single isolate). Serialises entitlement
+ * read-modify-write so parallel /consume calls in this isolate cannot
+ * both spend the last credit. Does not make KV globally linearisable. */
+const userLocks = new Map();
+function withUserLock(userId, fn) {
+  const prev = userLocks.get(userId) || Promise.resolve();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const chained = prev.then(() => gate);
+  userLocks.set(userId, chained);
+  return prev.then(fn).finally(() => {
+    release();
+    if (userLocks.get(userId) === chained) userLocks.delete(userId);
+  });
 }
